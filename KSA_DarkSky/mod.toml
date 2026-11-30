@@ -1,0 +1,4 @@
+﻿name = "DarkSky"
+
+[StarMap]
+EntryAssembly = "DarkSky"
