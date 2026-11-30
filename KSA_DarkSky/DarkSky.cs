@@ -18,7 +18,7 @@ namespace DarkSky
         private static float _occlusionAmount = 0f;
         internal static bool _occlusionOn = true;
         internal static int _rays = 32;
-        public static bool _windowOpen = true;
+        public static bool _windowOpen = false;
         internal static float _maxStarBrightness = 1.0f;
         internal static float _maxMilkyWayBrightness = 0.2f;
         internal static float _ringRadius = 2.0f;
