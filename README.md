@@ -27,7 +27,7 @@ enabled = true
 ## Gallery
 
 ### Day side
-![daySide](image link)
+![daySide](https://github.com/Restricted117/DarkSky/blob/master/images/day.png)
 
 ### Night side
-![nightSide](image link)
+![nightSide](https://github.com/Restricted117/DarkSky/blob/master/images/night.png)
