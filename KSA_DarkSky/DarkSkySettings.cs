@@ -19,6 +19,10 @@ namespace DarkSky
         public float SpriteBrightness { get; set; } = 1.0f;
         public float GlintScale { get; set; } = 0.3f;
         public bool DistantGlintDisabled { get; set; } = false;
+        public float HysteresisUp { get; set; } = 1.0f;
+        public float HysteresisDown { get; set; } = 0f;
+        public float LerpUp { get; set; } = 8.0f;
+        public float LerpDown { get; set; } = 2.5f;
     }
 
     internal static class DarkSkySettings
@@ -99,6 +103,7 @@ namespace DarkSky
             }
 
             Apply(data);
+
             if (needsRewrite)
             {
                 Save();
@@ -126,6 +131,10 @@ namespace DarkSky
                     SpriteBrightness = SpriteDimmer.SpriteBrightness,
                     GlintScale = SpriteDimmer.GlintScale,
                     DistantGlintDisabled = SpriteDimmer.SpritesDisabled,
+                    HysteresisUp = DarkSky._hysteresisUp,
+                    HysteresisDown = DarkSky._hysteresisDown,
+                    LerpUp = DarkSky._lerpUp,
+                    LerpDown = DarkSky._lerpDown,
                 };
 
                 string? dir = Path.GetDirectoryName(SavePath);
@@ -161,11 +170,17 @@ namespace DarkSky
             DarkSky._glintScale = SpriteDimmer.GlintScale;
             DarkSky._distantGlintDisabled = SpriteDimmer.SpritesDisabled;
 
+            DarkSky._hysteresisUp = Math.Clamp(d.HysteresisUp, 0f, 10f);
+            DarkSky._hysteresisDown = Math.Clamp(d.HysteresisDown, 0f, 10f);
+            DarkSky._lerpUp = Math.Clamp(d.LerpUp, 0f, 10f);
+            DarkSky._lerpDown = Math.Clamp(d.LerpDown, 0f, 10f);
+
             // force the tick to re-apply on its first sample
             DarkSky._appliedStar = -1f;
             DarkSky._appliedMilky = -1f;
 
-            // with occlusion off the tick returns early, so seed the max values now
+            // with occlusion off the tick fades to max, so seed the max values now
+            // (Initialize re-seeds the targets right after Load returns)
             if (!DarkSky._occlusionOn)
             {
                 SkyDimmer.StarBrightness = DarkSky._maxStarBrightness;

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using HarmonyLib;
 using KSA;
 using Brutal.Numerics;
@@ -20,6 +21,7 @@ namespace DarkSky
         private const double MetresToParsecs = 3.2407792887121616E-17;
         private const int MaxMasks = 64;
 
+        // ── reflection ───────────────────────────────────────────────────────
         private static readonly FieldInfo InstancesField =
             typeof(InstancedRenderTechnique<SpriteInstance>)
                 .GetField("Instances", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -28,29 +30,24 @@ namespace DarkSky
         private static readonly FieldInfo MilkyWayField =
             typeof(Program).GetField("_milkyWayRenderer", BindingFlags.Static | BindingFlags.NonPublic)!;
 
-        // ref accessor avoids boxing MappedMemory on every read
         private static readonly AccessTools.FieldRef<InstancedStarTechnique, MappedMemory> InstanceMemoryRef =
             AccessTools.FieldRefAccess<InstancedStarTechnique, MappedMemory>("_instanceMemory");
 
-        // ── cached game objects ──────────────────────────────────────────────
         private static InstancedStarTechnique? _starTech;
         private static MilkyWayRenderer? _milkyWay;
-        private static InstancedStarTechnique? _instancesOwner;
-        private static SpriteInstance[][]? _instances;
 
-        // ── cached masks (the game only re-masks on system load) ─────────────
+        // ── cached masks ─────────────────────────────────────────────────────
         private static StarMask[] _masks = Array.Empty<StarMask>();
         private static int[] _counts = Array.Empty<int>();
         private static CelestialSystem? _maskSystem;
         private static bool _masksChanged = true;
 
-        // ── pristine snapshot: lets us re-dim without re-filtering ───────────
+        // ── pristine star snapshot ───────────────────────────────────────────
         private static uint[] _pristine = Array.Empty<uint>();
         private static int _pristineCount = -1;
+        private static int _lastCapacity = -1;
 
-        private static float _lastBuiltFactor = float.NaN;
-
-        // ── BRUTAL blend preset: out = src * blendConstant + dst ─────────────
+        // ── Milky Way blend preset: out = src * blendConstant + dst ──────────
         private static readonly PtrOwner<VkPipelineColorBlendAttachmentState> DimAttachment = new(
             new VkPipelineColorBlendAttachmentState
             {
@@ -72,13 +69,62 @@ namespace DarkSky
                 Attachments = DimAttachment,
             });
 
+        // ── scoped dynamic state: renderer's states + BlendConstants ─────────
+        private static GCHandle _dynStatesPin;
+        private static PtrOwner<VkPipelineDynamicStateCreateInfo> _dynStateOwner;
+        private static VkPipelineDynamicStateCreateInfo* _dynStatePtr;
+
+        private static VkPipelineDynamicStateCreateInfo* GetMilkyWayDynamicState()
+        {
+            if (_dynStatePtr != null)
+                return _dynStatePtr;
+
+            var renderer = Program.GetRenderer();
+            var src = (VkPipelineDynamicStateCreateInfo*)renderer.DynamicStateInfo;
+
+            int count = src->DynamicStateCount;
+            var states = new VkDynamicState[count + 1];
+            bool hasBlendConstants = false;
+
+            for (int i = 0; i < count; i++)
+            {
+                states[i] = src->DynamicStates[i];
+                if (states[i] == VkDynamicState.BlendConstants)
+                    hasBlendConstants = true;
+            }
+
+            if (!hasBlendConstants)
+                states[count++] = VkDynamicState.BlendConstants;
+
+            // Pin the array so the pointer stays valid for the pipeline lifetime.
+            _dynStatesPin = GCHandle.Alloc(states, GCHandleType.Pinned);
+
+            var info = new VkPipelineDynamicStateCreateInfo
+            {
+                DynamicStateCount = count,
+                DynamicStates = (VkDynamicState*)_dynStatesPin.AddrOfPinnedObject(),
+            };
+
+            _dynStateOwner = new PtrOwner<VkPipelineDynamicStateCreateInfo>(info);
+            _dynStatePtr = (VkPipelineDynamicStateCreateInfo*)_dynStateOwner;
+            return _dynStatePtr;
+        }
+
+        // Injected after RenderPassInfo.SetupGraphicsPipeline(ref info).
+        // Only touches the Milky Way pipeline create info.
+        public static void PatchMilkyWayPipelineInfo(ref VkGraphicsPipelineCreateInfo info)
+        {
+            info.ColorBlendState = (VkPipelineColorBlendStateCreateInfo*)DimBlendState;
+            info.DynamicState = GetMilkyWayDynamicState();
+        }
+
         // ── helpers ──────────────────────────────────────────────────────────
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static uint Dim(uint packed, float f)
         {
-            uint c0 = (uint)(((packed >> 24) & 0xFF) * f);
-            uint c1 = (uint)(((packed >> 16) & 0xFF) * f);
-            uint c2 = (uint)(((packed >> 8) & 0xFF) * f);
+            uint c0 = (uint)Math.Min(255f, ((packed >> 24) & 0xFF) * f);
+            uint c1 = (uint)Math.Min(255f, ((packed >> 16) & 0xFF) * f);
+            uint c2 = (uint)Math.Min(255f, ((packed >> 8) & 0xFF) * f);
             return (c0 << 24) | (c1 << 16) | (c2 << 8) | (packed & 0xFF);
         }
 
@@ -87,16 +133,6 @@ namespace DarkSky
 
         private static MilkyWayRenderer? GetMilkyWay()
             => _milkyWay ??= MilkyWayField.GetValue(null) as MilkyWayRenderer;
-
-        private static SpriteInstance[][] GetInstances(InstancedStarTechnique tech)
-        {
-            if (!ReferenceEquals(tech, _instancesOwner) || _instances == null)
-            {
-                _instancesOwner = tech;
-                _instances = (SpriteInstance[][])InstancesField.GetValue(tech)!;
-            }
-            return _instances;
-        }
 
         private static void EnsureMasks()
         {
@@ -124,6 +160,13 @@ namespace DarkSky
                     (float)(stars[i].StarMaskRadius * MetresToParsecs));
         }
 
+        public static void InvalidateCache()
+        {
+            _pristineCount = -1;
+            _lastCapacity = -1;
+            _masksChanged = true;
+        }
+
         // ── stars ────────────────────────────────────────────────────────────
         public static void ReapplyStars()
         {
@@ -136,21 +179,22 @@ namespace DarkSky
             int slot = Program.MainViewport.ShaderSlot;
             int count = tech.InstanceCount[slot];
 
-            // Fast path: masks unchanged and snapshot valid -> write only `count`
-            // entries straight into the persistently-mapped buffer. No catalogue
-            // re-filter, no full-array CopyTo.
-            if (!_masksChanged && count > 0 && count == _pristineCount)
+            var instances = (SpriteInstance[][])InstancesField.GetValue(tech)!;
+            int capacity = instances[slot]?.Length ?? 0;
+
+            if (!_masksChanged && count > 0 && count == _pristineCount && capacity == _lastCapacity)
             {
-                WriteDimmedToGpu(tech, slot, count);
+                WriteDimmedToGpu(tech, count);
                 return;
             }
 
             _masksChanged = false;
+            _lastCapacity = capacity;
             Array.Clear(_counts);
-            tech.ApplyMasks(_masks, _counts);   // -> DimStarsPrefix -> game uploads
+            tech.ApplyMasks(_masks, _counts);
         }
 
-        private static void WriteDimmedToGpu(InstancedStarTechnique tech, int slot, int count)
+        private static void WriteDimmedToGpu(InstancedStarTechnique tech, int count)
         {
             ref MappedMemory mem = ref InstanceMemoryRef(tech);
             Span<SpriteInstance> dst = mem.AsSpan<SpriteInstance>();
@@ -159,17 +203,14 @@ namespace DarkSky
                 dst[i].PackedData = Dim(_pristine[i], f);
         }
 
-        // Prefix on UpdateInstanceBuffer. The game's ApplyMasks is the only caller
-        // and it always re-filters from _loaded first, so the incoming data is
-        // pristine here — safe to re-snapshot unconditionally. We never call
-        // UpdateInstanceBuffer ourselves (the fast path writes mapped memory).
         public static void DimStarsPrefix(InstancedStarTechnique __instance)
         {
             int slot = Program.MainViewport.ShaderSlot;
             int count = __instance.InstanceCount[slot];
             if (count == 0) { _pristineCount = 0; return; }
 
-            var stars = GetInstances(__instance)[slot];
+            var stars = ((SpriteInstance[][])InstancesField.GetValue(__instance)!)[slot];
+            _lastCapacity = stars.Length;
 
             if (_pristine.Length < count) _pristine = new uint[count];
             for (int i = 0; i < count; i++) _pristine[i] = stars[i].PackedData;
@@ -178,38 +219,43 @@ namespace DarkSky
             float f = Math.Clamp(StarBrightness, 0f, 1f);
             for (int i = 0; i < count; i++)
                 stars[i].PackedData = Dim(_pristine[i], f);
-            // original method then copies the dimmed array to the GPU
         }
 
         // ── milky way ────────────────────────────────────────────────────────
         public static void UpdateBlendConstants()
         {
+            // Static fallback only. The dynamic prefix overrides this per draw.
             float f = Math.Clamp(MilkyWayBrightness, 0f, 1f);
             var p = (VkPipelineColorBlendStateCreateInfo*)DimBlendState;
             p->BlendConstants = new float4(new float3(f, f, f), f);
         }
 
+        // Kept for API compatibility. No pipeline rebuild / WaitIdle anymore.
         public static void RebuildMilkyWay()
         {
-            if (!Program.IsLoaded) return;
-            var mw = GetMilkyWay();
-            if (mw == null) return;
-
-            float f = Math.Clamp(MilkyWayBrightness, 0f, 1f);
-            if (f == _lastBuiltFactor) return;   // pipeline already has this factor
-
+            MilkyWayBrightness = Math.Clamp(MilkyWayBrightness, 0f, 1f);
             UpdateBlendConstants();
-            Program.GetRenderer().Device.WaitIdle();
-            mw.RebuildFrameResources();
-            _lastBuiltFactor = f;
         }
 
+        private static void SetBlendConstants(CommandBuffer cmd, float f)
+        {
+            float* p = stackalloc float[4] { f, f, f, f };
+            cmd.SetBlendConstants<CommandBuffer>(p);
+        }
+
+        // Swap BlendAdditive for ours, and inject the scoped dynamic-state patch.
         public static IEnumerable<CodeInstruction> MilkyWayTranspiler(IEnumerable<CodeInstruction> instructions)
         {
             var ours = AccessTools.Field(typeof(SkyDimmer), nameof(DimBlendState));
+            var patch = AccessTools.Method(typeof(SkyDimmer), nameof(PatchMilkyWayPipelineInfo));
+            var codes = new List<CodeInstruction>(instructions);
             int swapped = 0;
-            foreach (var c in instructions)
+            int injected = 0;
+
+            for (int i = 0; i < codes.Count; i++)
             {
+                var c = codes[i];
+
                 if (c.opcode == OpCodes.Ldsfld && c.operand is FieldInfo fi && fi.Name == "BlendAdditive")
                 {
                     yield return new CodeInstruction(OpCodes.Ldsfld, ours);
@@ -223,9 +269,51 @@ namespace DarkSky
                     swapped++;
                     continue;
                 }
+
                 yield return c;
+
+                // After SetupGraphicsPipeline(ref info), patch the same local.
+                if ((c.opcode == OpCodes.Call || c.opcode == OpCodes.Callvirt)
+                    && c.operand is MethodInfo setup && setup.Name == "SetupGraphicsPipeline"
+                    && i > 0
+                    && (codes[i - 1].opcode == OpCodes.Ldloca || codes[i - 1].opcode == OpCodes.Ldloca_S))
+                {
+                    yield return new CodeInstruction(OpCodes.Ldloca, codes[i - 1].operand);
+                    yield return new CodeInstruction(OpCodes.Call, patch);
+                    injected++;
+                }
             }
-            Console.WriteLine($"[DarkSky] milky way blend swap: {swapped}");
+
+            Console.WriteLine($"[DarkSky] milky way blend swap: {swapped}, dynamic inject: {injected}");
+        }
+
+        // ── patches picked up by PatchAll ────────────────────────────────────
+        [HarmonyPatch(typeof(InstancedStarTechnique), "CreateInstanceBuffer")]
+        private static class BufferRebuildPatch
+        {
+            [HarmonyPostfix]
+            private static void Postfix()
+            {
+                InvalidateCache();
+                ReapplyStars();
+            }
+        }
+
+        [HarmonyPatch(typeof(MilkyWayRenderer), nameof(MilkyWayRenderer.RenderMilkyWay))]
+        private static class MilkyWayRenderPatch
+        {
+            [HarmonyPrefix]
+            private static void Prefix(CommandBuffer inCommandBuffer)
+            {
+                SetBlendConstants(inCommandBuffer, Math.Clamp(MilkyWayBrightness, 0f, 1f));
+            }
+
+            [HarmonyPostfix]
+            private static void Postfix(CommandBuffer inCommandBuffer)
+            {
+                // Restore so subsequent draws don't inherit the Milky Way factor.
+                SetBlendConstants(inCommandBuffer, 1f);
+            }
         }
     }
 }
