@@ -1,4 +1,4 @@
-**Last tested KSA version for latest release: v2026.11.25.5949**
+**Last tested KSA version for latest release: v2026.12.7.6067**
 
 # DarkSky
 Dark Sky is a KSA mod that dynamically dims the skybox based on how obstructed the current star is to the view port camera. Dark sky also allows you to change the max brightness of the stars/milky way and adjust the size/brightness of distant object sprites.
