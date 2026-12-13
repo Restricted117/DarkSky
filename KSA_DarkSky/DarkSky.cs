@@ -346,6 +346,9 @@ namespace DarkSky
     {
         static void Postfix()
         {
+            if (Program.IsEditorOpen)
+                return;
+
             if (!ImGui.BeginMenu("DarkSky")) return;
             try
             {
